@@ -1214,6 +1214,22 @@ def scan_loop():
         time.sleep(max(0, CHECK_EVERY - (time.time() - now)))
 
 
+def mdns_targets(ip):
+    """(interface index, address) pairs to announce: ip on the interface that has it and, when this machine is
+    on another network too (say, moving from one router to another), its own address there, so each network
+    is told an address it can reach. -1 (every interface) when ip isn't on this machine."""
+    run = lambda *a: subprocess.run(["ip", "-4", *a], capture_output=True, text=True, env=C_LOCALE).stdout
+    addrs = re.findall(r"^\d+: (\S+)\s+inet (\S+)/", run("-o", "addr"), re.M)  # (interface, address), first is primary
+    dev = {a: d for d, a in reversed(addrs)}
+    if ip not in dev:
+        return [(-1, ip)]
+    out = [(socket.if_nametoindex(dev[ip]), ip)]
+    for d in dict.fromkeys(re.findall(r" dev (\S+)", run("route", "show", "default"))):  # networks with a way out
+        if d != dev[ip] and (a := next((a for i, a in addrs if i == d), None)):
+            out.append((socket.if_nametoindex(d), a))
+    return out
+
+
 def mdns_loop(name, ip):
     """Announce name.local -> ip through avahi, for as long as Heimdall runs. No root needed."""
     try:
@@ -1221,20 +1237,32 @@ def mdns_loop(name, ip):
     except ImportError:
         print(f"Not announcing {name}: needs python3-dbus (sudo apt install python3-dbus)")
         return
-    group = None
+    groups = {}  # (interface, address) -> its avahi entry group, or False while announcing it keeps failing
     while True:
         try:
-            if not group or group.GetState() not in (1, 2):  # registering / established
-                bus = dbus.SystemBus()
-                server = dbus.Interface(bus.get_object("org.freedesktop.Avahi", "/"), "org.freedesktop.Avahi.Server")
-                group = dbus.Interface(bus.get_object("org.freedesktop.Avahi", server.EntryGroupNew()), "org.freedesktop.Avahi.EntryGroup")
-                # 16 = no reverse record: avahi already names this machine's own addresses, and would call it a collision
-                group.AddAddress(-1, 0, dbus.UInt32(16), name, ip)
-                group.Commit()
-        except Exception as e:  # avahi restarting or missing: try again shortly
-            if group is not False:
-                print(f"Couldn't announce {name} (is avahi running?): {e}")
-            group = False
+            targets = mdns_targets(ip)
+        except Exception:
+            targets = list(groups) or [(-1, ip)]
+        for t in [t for t in groups if t not in targets]:  # an interface that went away, or changed address
+            try:
+                groups.pop(t).Free()
+            except Exception:
+                pass
+        for t in targets:
+            group = groups.get(t)
+            try:
+                if not group or group.GetState() not in (1, 2):  # registering / established
+                    bus = dbus.SystemBus()
+                    server = dbus.Interface(bus.get_object("org.freedesktop.Avahi", "/"), "org.freedesktop.Avahi.Server")
+                    group = dbus.Interface(bus.get_object("org.freedesktop.Avahi", server.EntryGroupNew()), "org.freedesktop.Avahi.EntryGroup")
+                    # 16 = no reverse record: avahi already names this machine's own addresses, and would call it a collision
+                    group.AddAddress(t[0], 0, dbus.UInt32(16), name, t[1])
+                    group.Commit()
+                    groups[t] = group
+            except Exception as e:  # avahi restarting or missing: try again shortly
+                if groups.get(t) is not False:
+                    print(f"Couldn't announce {name} as {t[1]} (is avahi running?): {e}")
+                groups[t] = False
         time.sleep(30)
 
 
