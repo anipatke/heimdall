@@ -21,6 +21,7 @@ APP=/opt/heimdall          # code: owned by root, so the service can't change wh
 DATA=/var/lib/heimdall     # logs, state, trends and heimdall.toml: owned by the heimdall user
 ME=$(id -un)
 ADDRESS=""
+KEPT=""
 API_KEY=""
 KEY_FILE=/etc/heimdall/anthropic_key   # root-only at rest; systemd hands it to the service (LoadCredential), never via the environment
 
@@ -47,7 +48,7 @@ done
 # a re-run (say, to add a key) keeps the address an earlier --address set up, rather than quietly dropping it
 if [ -z "$ADDRESS" ] && [ -f "$UNIT" ]; then
   ADDRESS=$(sed -n 's/^Environment=MDNS_IP=//p' "$UNIT" | head -1)
-  [ -n "$ADDRESS" ] && echo "Keeping heimdall.local on its own address, $ADDRESS, as set up before."
+  KEPT=$ADDRESS
 fi
 
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "Heimdall needs Python 3.11 or newer."; exit 1; }
@@ -118,6 +119,20 @@ else
 fi
 
 DEV=$(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)
+# a kept address from a network this machine has since left (a new router, say) would point heimdall.local
+# at nothing: drop it. Stopping first lets the old service take that address and its port 80 back down.
+if [ -n "$KEPT" ]; then
+  NETWORK=$(ip -4 route show dev "$DEV" scope link proto kernel | awk 'NR==1{print $1}')
+  if python3 -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2]))' "$KEPT" "$NETWORK" 2>/dev/null; then
+    echo "Dropping heimdall.local's own address, $KEPT: it isn't on this machine's network ($NETWORK) any more."
+    sudo systemctl disable --now heimdall-address.timer 2>/dev/null || true
+    sudo systemctl stop heimdall 2>/dev/null || true
+    sudo rm -f "$KEEP.service" "$KEEP.timer"
+    ADDRESS=""
+  else
+    echo "Keeping heimdall.local on its own address, $KEPT, as set up before."
+  fi
+fi
 EXTRA=""
 if [ -n "$ADDRESS" ]; then
   PREFIX=$(ip -4 -o addr show dev "$DEV" | sed -n 's/.*inet [0-9.]*\/\([0-9]*\).*/\1/p' | head -1)
@@ -207,10 +222,13 @@ WantedBy=heimdall.service
 EOF
 fi
 
-# let devices at home through the firewall, if ufw is on (nothing from outside your network)
+# let devices at home through the firewall, if ufw is on (nothing from outside your network): on every
+# network with a way out, since while moving to a new router this machine may be on both
 if sudo ufw status 2>/dev/null | grep -q "Status: active"; then
-  NETWORK=$(ip -4 route show dev "$DEV" scope link | awk 'NR==1{print $1}')
-  sudo ufw allow from "$NETWORK" to any port "$PORT" proto tcp comment Heimdall >/dev/null
+  for D in $(ip -4 route show default | sed -n 's/.* dev \([^ ]*\).*/\1/p' | sort -u); do
+    NETWORK=$(ip -4 route show dev "$D" scope link proto kernel | awk 'NR==1{print $1}')
+    if [ -n "$NETWORK" ]; then sudo ufw allow from "$NETWORK" to any port "$PORT" proto tcp comment Heimdall >/dev/null; fi
+  done
 fi
 
 sudo systemctl daemon-reload
